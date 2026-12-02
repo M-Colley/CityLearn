@@ -5,7 +5,7 @@ O [guia de publicação](publishing.md) descreve o procedimento para mantenedore
 
 ## Por publicar
 
-- Foi adicionado um exemplo que converte paragens e dados de bateria do SUMO em horários de carregamento do CityLearn com o SOC à chegada e a energia líquida da viagem.
+- O comando `citylearn sumo-convert` converte as paragens e os dados de bateria de uma simulação do SUMO com potência de carregamento zero em horários de carregamento com SOC à chegada e energia de viagem com sinal calculada a partir da carga armazenada.
 
 ## v3.9.2 - 2026-12-01
 

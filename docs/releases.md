@@ -10,7 +10,7 @@ For package publication, version policy and the release checklist, see the
 
 ## Unreleased
 
-- Added an example that converts SUMO stops and battery output to CityLearn charger schedules with recorded arrival SOC and net trip energy.
+- Added `citylearn sumo-convert` to convert a zero-power SUMO run's stops and battery output to charger schedules with recorded arrival SOC and signed trip energy from stored charge.
 
 ## v3.9.2 - 2026-12-01
 
