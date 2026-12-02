@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 import numpy as np
 
 from citylearn.data import ChargerSimulation
-from citylearn.mobility import MobilityInterface, MobilityProvider, _finite_number, _fraction, _steps
+from citylearn.mobility import MobilityInterface, MobilityProvider, _fraction, _steps
 
 if TYPE_CHECKING:
     from citylearn.citylearn import CityLearnEnv
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 EXTERNAL_SOURCE = 'external'
 AWAY, CONNECTED, INCOMING = 3, 1, 2
 UNKNOWN_STEPS = -1
-UNKNOWN_SOC = -0.1
+UNAVAILABLE_SENTINEL = -1.0
 
 
 def parse_charger_simulation_source(value: Any, path: str) -> Optional[str]:
@@ -52,9 +52,6 @@ def external_charger_simulation(rows: int) -> ChargerSimulation:
         electric_vehicle_session_id=[''] * rows,
         noise_std=0.0,
     )
-    simulation.electric_vehicle_current_soc = np.full(rows, UNKNOWN_SOC, dtype='float32')
-    simulation.electric_vehicle_connected_seconds = np.full(rows, np.nan, dtype='float64')
-    simulation.electric_vehicle_discharge_soc_floor = np.full(rows, np.nan, dtype='float64')
     simulation.source = EXTERNAL_SOURCE
     return simulation
 
@@ -62,6 +59,10 @@ def external_charger_simulation(rows: int) -> ChargerSimulation:
 def is_external(charger: Any) -> bool:
     simulation = getattr(charger, 'charger_simulation', None)
     return getattr(simulation, 'source', None) == EXTERNAL_SOURCE
+
+
+def is_external_connection_boundary(charger: Any, time_step: int) -> bool:
+    return is_external(charger) and time_step in getattr(charger, '_topology_connection_soc', {})
 
 
 _ROW_FIELDS = (
@@ -72,8 +73,6 @@ _ROW_FIELDS = (
     'electric_vehicle_required_soc_departure',
     'electric_vehicle_estimated_arrival_time',
     'electric_vehicle_estimated_soc_arrival',
-    'electric_vehicle_connected_seconds',
-    'electric_vehicle_discharge_soc_floor',
 )
 
 
@@ -179,28 +178,6 @@ class CityLearnMobilityService:
         else:
             self._call_provider(lambda provider: provider.update(self.env, time_step))
 
-    def before_association(self):
-        """Record the SOC a session on an external charger starts with.
-
-        The runtime arrival, the KPI arrival reference and the departure audit all read the
-        session's first row of ``electric_vehicle_current_soc``. Without an explicit value it is
-        the vehicle's own SOC, so the session continues from the SOC CityLearn holds.
-        """
-
-        t = int(self.env.time_step)
-        for charger in self._external.values():
-            simulation = charger.charger_simulation
-            if not self._session_starts(simulation, t):
-                continue
-
-            reference = simulation.electric_vehicle_current_soc
-            if 0.0 <= float(reference[t]) <= 1.0:
-                continue
-
-            ev = self._vehicles.get(simulation.electric_vehicle_id[t])
-            if ev is not None:
-                reference[t] = ev.battery.soc[t]
-
     def _call_provider(self, call):
         if self._episode_provider is None:
             return
@@ -219,12 +196,9 @@ class CityLearnMobilityService:
         simulation.electric_vehicle_id[t] = ''
         simulation.electric_vehicle_session_id[t] = ''
         simulation.electric_vehicle_departure_time[t] = UNKNOWN_STEPS
-        simulation.electric_vehicle_required_soc_departure[t] = UNKNOWN_SOC
+        simulation.electric_vehicle_required_soc_departure[t] = UNAVAILABLE_SENTINEL
         simulation.electric_vehicle_estimated_arrival_time[t] = UNKNOWN_STEPS
-        simulation.electric_vehicle_estimated_soc_arrival[t] = UNKNOWN_SOC
-        simulation.electric_vehicle_current_soc[t] = UNKNOWN_SOC
-        simulation.electric_vehicle_connected_seconds[t] = np.nan
-        simulation.electric_vehicle_discharge_soc_floor[t] = np.nan
+        simulation.electric_vehicle_estimated_soc_arrival[t] = UNAVAILABLE_SENTINEL
 
     @staticmethod
     def _count_down(value) -> int:
@@ -248,9 +222,6 @@ class CityLearnMobilityService:
             )
             simulation.electric_vehicle_required_soc_departure[t] = (
                 simulation.electric_vehicle_required_soc_departure[previous]
-            )
-            simulation.electric_vehicle_discharge_soc_floor[t] = (
-                simulation.electric_vehicle_discharge_soc_floor[previous]
             )
 
         elif state == INCOMING:
@@ -351,7 +322,6 @@ class CityLearnMobilityService:
 
     def connect(
         self, charger_id, ev_id, *, soc=None, departure_steps=None, required_soc=None, session_id=None,
-        connected_seconds=None, discharge_soc_floor=None,
     ):
         self._require_writes('connect')
         key, charger = self._resolve_charger(charger_id, external=True)
@@ -361,13 +331,7 @@ class CityLearnMobilityService:
 
         soc = None if soc is None else _fraction(soc, 'soc')
         required_soc = None if required_soc is None else _fraction(required_soc, 'required_soc')
-        discharge_soc_floor = None if discharge_soc_floor is None else _fraction(discharge_soc_floor, 'discharge_soc_floor')
         departure_steps = None if departure_steps is None else self._countdown(departure_steps, 'departure_steps')
-        if connected_seconds is not None:
-            connected_seconds = _finite_number(connected_seconds, 'connected_seconds')
-            step_seconds = float(self.env.seconds_per_time_step)
-            if not 0.0 <= connected_seconds <= step_seconds:
-                raise ValueError(f'connected_seconds must be in [0, {step_seconds:g}], got {connected_seconds!r}.')
         if session_id is not None:
             session_id = str(session_id)
             if session_id.strip() in {'', 'nan'}:
@@ -412,12 +376,7 @@ class CityLearnMobilityService:
             simulation.electric_vehicle_departure_time[t] = departure_steps
         if required_soc is not None:
             simulation.electric_vehicle_required_soc_departure[t] = required_soc
-        if discharge_soc_floor is not None:
-            simulation.electric_vehicle_discharge_soc_floor[t] = discharge_soc_floor
-        if connected_seconds is not None:
-            simulation.electric_vehicle_connected_seconds[t] = connected_seconds
         if soc is not None:
-            simulation.electric_vehicle_current_soc[t] = UNKNOWN_SOC
             self._set_soc(ev, soc)
 
     def incoming(self, charger_id, ev_id, *, arrival_steps=None, soc_on_arrival=None):
@@ -469,7 +428,8 @@ class CityLearnMobilityService:
         battery = ev.battery
         t = int(battery.time_step)
         before = float(battery.soc[t])
-        battery.force_set_soc(float(soc))
+        if np.float32(soc) != before:
+            battery.force_set_soc(float(soc))
         # An SOC reported by the mobility simulation is known before this step's control action.
         ev._arrival_soc_time_step = t
         self._soc_set_this_step.add(ev.name)
@@ -574,4 +534,3 @@ class MobilityReplay:
             for name, values in fields.items():
                 if t < len(values):
                     getattr(simulation, name)[t] = values[t]
-            simulation.electric_vehicle_current_soc[t] = UNKNOWN_SOC

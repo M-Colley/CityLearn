@@ -34,7 +34,7 @@ Os dois primeiros métodos podem escrever através de `env.mobility`. O método 
 
 Uma ligação mantém-se até que o fornecedor a liberte ou substitua. As contagens até à chegada e à partida diminuem até zero. O fornecedor controla quando o veículo se desliga. As propriedades `external_charger_ids`, `external_vehicle_ids` e `vehicle_ids` enumeram os identificadores conhecidos.
 
-No início de uma sessão, `connect(..., soc=...)` pode indicar o SOC de chegada. Se este for omitido, o CityLearn usa o SOC atual do veículo. `departure_steps` e `required_soc` definem a previsão de partida e o SOC pretendido. O argumento opcional `session_id` distingue sessões consecutivas no mesmo veículo e carregador. `connected_seconds` define a duração da transferência de potência no intervalo atual. `discharge_soc_floor` define o limite de descarga da sessão. Se o serviço elétrico limitar a potência do carregador, utiliza a potência durante a ligação. A oferta e a procura durante uma falha de energia consideram a energia transferida durante essa ligação. O fornecedor lê a potência média do intervalo de controlo completo.
+No início de uma sessão, `connect(..., soc=...)` pode indicar o SOC de chegada. Se este for omitido, o CityLearn usa o SOC atual do veículo. `departure_steps` e `required_soc` definem a previsão de partida e o SOC pretendido. A `Battery` do veículo determina os limites físicos do SOC. O argumento opcional `session_id` distingue sessões consecutivas no mesmo veículo e carregador. As previsões e os objetivos de SOC desconhecidos usam `-1.0`.
 
 O controlador recebe as observações habituais dos carregadores após a associação. Na interface de entidades, o SOC de um veículo é visível enquanto está ligado. O fornecedor pode ler o SOC de um veículo afastado.
 
@@ -42,24 +42,77 @@ O controlador recebe as observações habituais dos carregadores após a associa
 
 A referência business-as-usual do CityLearn repete as ligações observadas e aplica as variações de SOC registadas pelo fornecedor ao seu próprio histórico de carga. Esta comparação fixa a mobilidade observada. Para avaliar como outra política de carregamento afeta os percursos ou o estacionamento, execute um episódio separado em tempo real no SUMO com essa política.
 
-## Exemplo
+Os dados de comparação exportados registam a classe do fornecedor e os identificadores dos carregadores e veículos externos. Também registam que a referência business-as-usual repete a mobilidade observada.
+
+## Amostragem das ligações
+
+O fornecedor indica um estado de ligação para cada intervalo de controlo do CityLearn. Use um passo que corresponda à cadência dos dados dos edifícios. O CityLearn aceita dados com intervalos de 15 segundos. Com potência fixa, amostrar uma paragem isolada no início de cada intervalo de 15 segundos pode alterar a energia total em menos do que a energia de um intervalo. A 11 kW, isso corresponde a 0,046 kWh. Uma paragem pode ocorrer inteiramente entre duas amostras.
+
+## Exemplo opcional com TraCI
+
+Instale o SUMO, coloque o executável em `PATH` e instale o pacote Python `traci`. Configure o CityLearn com um carregador externo chamado `charger_1_1` e um veículo chamado `EV_1`. No cenário do SUMO, defina uma área de estacionamento chamada `home` e um veículo com o mesmo identificador e uma paragem prevista nessa área. Use um passo do SUMO que divida o intervalo do CityLearn.
+
+O fornecedor comunica a energia e o SOC de cada intervalo concluído no CityLearn, avança o SUMO até ao início do intervalo seguinte e consulta a área de estacionamento. Um estudo pode substituir `report` por uma função que atualize o percurso ou o plano de estacionamento do veículo no SUMO com base nesses valores.
 
 ```python
-class Provider:
+import traci
+
+from citylearn.citylearn import CityLearnEnv
+
+
+class SumoParking:
+    def __init__(self, sumocfg, on_settled):
+        self.sumocfg = sumocfg
+        self.on_settled = on_settled
+        self.connection = None
+
     def reset(self, env):
-        env.mobility.connect("charger_1_1", "EV_1", soc=0.4, departure_steps=2)
+        self.close()
+        traci.start(["sumo", "-c", self.sumocfg], label="citylearn")
+        self.connection = traci.getConnection("citylearn")
+        self.start_s = self.connection.simulation.getTime()
+        self._publish(env)
 
     def update(self, env, time_step):
-        if time_step == 2:
+        self._settle_and_advance(env, time_step)
+        self._publish(env)
+
+    def finalize(self, env):
+        self._settle_and_advance(env, env.time_step)
+
+    def _settle_and_advance(self, env, time_step):
+        self.on_settled(
+            self.connection,
+            env.mobility.vehicle_soc("EV_1"),
+            env.mobility.charger_energy_kwh("charger_1_1"),
+        )
+        self.connection.simulationStep(self.start_s + time_step * env.seconds_per_time_step)
+
+    def _publish(self, env):
+        if "EV_1" in self.connection.parkingarea.getVehicleIDs("home"):
+            env.mobility.connect("charger_1_1", "EV_1")
+        else:
             env.mobility.away("charger_1_1")
-            soc = env.mobility.vehicle_soc("EV_1")
-            env.mobility.set_vehicle_soc("EV_1", max(0.0, soc - 0.1))
-        elif time_step == 3:
-            env.mobility.connect("charger_2_1", "EV_1", connected_seconds=450)
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
 
 
-env.mobility_provider = Provider()
-observations, info = env.reset()
+def report(connection, soc, ac_kwh):
+    print(connection.simulation.getTime(), soc, ac_kwh)
+
+
+env = CityLearnEnv("schema.json", central_agent=True, interface="flat")
+provider = SumoParking("scenario.sumocfg", report)
+env.mobility_provider = provider
+try:
+    env.reset()
+    actions = [[float(name == "electric_vehicle_storage_charger_1_1") for name in env.action_names[0]]]
+    while not env.terminated:
+        env.step(actions)
+finally:
+    provider.close()
+    env.close()
 ```
-
-O exemplo assume um intervalo de controlo de 900 segundos e dois carregadores externos. O [adaptador de referência para SUMO](https://github.com/M-Colley/mobility-energy-cosim) implementa o ciclo de vida do fornecedor com um simulador externo.

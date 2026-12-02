@@ -16,6 +16,7 @@ from citylearn.internal.actions import (
     building_action_kwargs,
 )
 from citylearn.internal.histories import default_history
+from citylearn.internal.mobility import is_external
 from citylearn.internal.scalars import clip_action, numpy1_scalar
 
 from citylearn import random_streams
@@ -1122,9 +1123,6 @@ class CityLearnRuntimeService:
         r"""Associate charger to its corresponding EV based on charger simulation state."""
 
         env = self.env
-        mobility = getattr(env, '_mobility_service', None)
-        if mobility is not None and mobility.active:
-            mobility.before_association()
         ev_by_name = {ev.name: ev for ev in env.electric_vehicles}
 
         def _resolve_arrival_soc(
@@ -1290,6 +1288,16 @@ class CityLearnRuntimeService:
                         previous_runtime_ev is not ev or session_changed
                     )
                     if is_new_connection:
+                        if is_external(charger):
+                            # The provider sets telemetry explicitly. Record the battery state for
+                            # observations and departure KPIs without reapplying it.
+                            boundary_soc = getattr(charger, '_topology_connection_soc', None)
+                            if boundary_soc is None:
+                                boundary_soc = charger._topology_connection_soc = {}
+                            boundary_soc[env.time_step] = float(ev.battery.soc[env.time_step])
+                            ev._arrival_soc_time_step = env.time_step
+                            continue
+
                         continuing_schedule = prev_state == 1 and prev_ev_id == ev_id and not session_changed
                         topology_connection = env._topology_service.enabled and (
                             getattr(charger, '_topology_added_time_step', None) == env.time_step

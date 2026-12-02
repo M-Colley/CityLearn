@@ -93,9 +93,8 @@ class MobilityInterface:
     ``electric_vehicles_def``.
     State of charge (SOC) values are fractions in [0, 1].
 
-    A connection persists from one time step to the next until :meth:`away` or another call
-    changes it; the departure and arrival countdowns decrease by one per step and stop at 0.
-    ``connected_seconds`` applies to one time step only.
+    A connection applies for the whole control interval. It persists until :meth:`away` or another call
+    changes it. The departure and arrival countdowns decrease by one per step and stop at 0.
     """
 
     def __init__(self, service: 'CityLearnMobilityService'):
@@ -112,8 +111,6 @@ class MobilityInterface:
         departure_steps: Optional[int] = None,
         required_soc: Optional[float] = None,
         session_id: Optional[str] = None,
-        connected_seconds: Optional[float] = None,
-        discharge_soc_floor: Optional[float] = None,
     ) -> None:
         """Plug ``ev_id`` into the external charger ``charger_id`` at the current time step.
 
@@ -128,29 +125,20 @@ class MobilityInterface:
             SOC like :meth:`set_vehicle_soc`. Without it the session starts from the SOC the
             vehicle has in CityLearn.
         departure_steps: int, optional
-            Time steps until departure; the vehicle leaves at the end of the time step where the
-            countdown is 1. Values beyond the episode length are stored as the episode length,
-            the upper bound of the observation space. Unknown (``-1``) when omitted at session
-            start; kept when omitted on a running session.
+            Estimated time steps until departure. Values beyond the episode length are stored
+            as the episode length, the upper bound of the observation space. Unknown (``-1``)
+            when omitted at session start. Kept when omitted on a running session.
         required_soc: float, optional
             SOC the user requires at departure. Unknown when omitted at session start; kept when
             omitted on a running session.
         session_id: str, optional
             Session identity. A different ID for the vehicle already connected here starts a new
             session. Generated when omitted at session start.
-        connected_seconds: float, optional
-            Seconds of this time step during which the vehicle is plugged in, in
-            [0, ``seconds_per_time_step``]. The energy of this step is limited to that time at the
-            commanded power. Applies to the current time step only.
-        discharge_soc_floor: float, optional
-            Discharging in this session never takes the battery below this SOC, e.g. the energy
-            the vehicle needs for its next trip. Kept for the rest of the session.
         """
 
         self._service.connect(
             charger_id, ev_id, soc=soc, departure_steps=departure_steps, required_soc=required_soc,
-            session_id=session_id, connected_seconds=connected_seconds,
-            discharge_soc_floor=discharge_soc_floor,
+            session_id=session_id,
         )
 
     def incoming(

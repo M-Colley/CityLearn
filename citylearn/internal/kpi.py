@@ -902,8 +902,6 @@ class CityLearnKPIService:
 
         soc = float(arrival_soc)
         connected_steps = max(int(departure_index) - int(interval_start) + 1, 0)
-        # Schedules written by a mobility provider may limit a step to the seconds plugged in.
-        connected_seconds = getattr(sim, 'electric_vehicle_connected_seconds', None)
 
         # Replay the concrete battery implementation in compact, isolated buffers.
         # No real state, RNG, degradation history or episode tracker is advanced.
@@ -1048,17 +1046,11 @@ class CityLearnKPIService:
                     power_kw = 0.0
 
             charger_efficiency = self._ev_charger_charge_efficiency(charger, power_kw, charger_power_kw)
-            duration_seconds = self._external_row_value(connected_seconds, step)
-            transfer_hours = step_hours if duration_seconds is None else duration_seconds / 3600.0
             if replay is not None:
                 if offset:
                     replay.next_time_step()
                 ratio = replay.time_step_ratio or 1.0
-                energy = power_kw * transfer_hours * charger_efficiency / ratio
-                if duration_seconds is None:
-                    replay.charge(energy)
-                else:
-                    replay.charge(energy, duration_seconds=duration_seconds)
+                replay.charge(power_kw * step_hours * charger_efficiency / ratio)
                 soc = float(replay.soc[offset])
             else:
                 # Compatibility for legacy battery adapters without a physical
@@ -1073,14 +1065,10 @@ class CityLearnKPIService:
                     battery, power_kw * charger_efficiency, soc,
                 )
                 eta = self._ev_battery_charge_one_way_efficiency(battery, battery_power)
-                soc = float(np.clip(soc + battery_power * transfer_hours * eta / capacity_kwh,
+                soc = float(np.clip(soc + battery_power * step_hours * eta / capacity_kwh,
                                     0.0, getattr(battery, 'max_soc', 1.0)))
 
         return soc
-
-    def _external_row_value(self, values, time_step):
-        value = self._safe_sequence_value(values, time_step) if values is not None else None
-        return float(value) if value is not None and math.isfinite(float(value)) else None
 
     def _ev_departure_min_discharge_soc(
         self, building, charger, sim, ev, states, departure_index,
@@ -1129,8 +1117,6 @@ class CityLearnKPIService:
         soc = float(arrival_soc)
         connected_steps = max(int(departure_index) - int(interval_start) + 1, 0)
         eps = self.EV_DEPARTURE_EPS
-        connected_seconds = getattr(sim, 'electric_vehicle_connected_seconds', None)
-        discharge_soc_floor = getattr(sim, 'electric_vehicle_discharge_soc_floor', None)
 
         replay = None
         if isinstance(battery, Battery):
@@ -1156,9 +1142,6 @@ class CityLearnKPIService:
                 if audit and self._ev_power_outage_at_step(building, step):
                     power_kw = 0.0
 
-            duration_seconds = self._external_row_value(connected_seconds, step)
-            soc_floor = self._external_row_value(discharge_soc_floor, step)
-            transfer_hours = step_hours if duration_seconds is None else duration_seconds / 3600.0
             if replay is not None:
                 if offset:
                     replay.next_time_step()
@@ -1167,11 +1150,9 @@ class CityLearnKPIService:
                         charger, power_kw, charger_discharge_power_kw,
                     )
                     ratio = replay.time_step_ratio or 1.0
-                    energy = -power_kw * transfer_hours / max(charger_efficiency, ZERO_DIVISION_PLACEHOLDER) / ratio
-                    if duration_seconds is None and soc_floor is None:
-                        replay.charge(energy)
-                    else:
-                        replay.charge(energy, duration_seconds=duration_seconds, soc_floor=soc_floor)
+                    replay.charge(
+                        -power_kw * step_hours / max(charger_efficiency, ZERO_DIVISION_PLACEHOLDER) / ratio
+                    )
                 else:
                     replay.charge(0.0)
                 soc = float(replay.soc[offset])
@@ -1189,10 +1170,8 @@ class CityLearnKPIService:
                     battery_power = self._ev_battery_max_output_power_kw(battery, dc_power_kw, soc)
                     eta = self._ev_battery_charge_one_way_efficiency(battery, battery_power)
                     min_soc = max(0.0, 1.0 - float(getattr(battery, 'depth_of_discharge', 1.0)))
-                    if soc_floor is not None:
-                        min_soc = max(min_soc, soc_floor)
                     if soc > min_soc:
-                        delta_soc = battery_power * transfer_hours / max(eta, ZERO_DIVISION_PLACEHOLDER) / capacity_kwh
+                        delta_soc = battery_power * step_hours / max(eta, ZERO_DIVISION_PLACEHOLDER) / capacity_kwh
                         soc = float(max(min_soc, soc - delta_soc))
 
         return soc

@@ -15,7 +15,6 @@ from citylearn.citylearn import CityLearnEnv
 from citylearn.data import DeferrableApplianceSimulation
 from citylearn.energy_model import DeferrableAppliance, Escalator
 from citylearn.internal.balance_audit import IndependentBalanceAudit
-from citylearn.mobility import MobilityProvider
 
 MINUTE_DATASET = Path(__file__).resolve().parent / 'data' / 'minute_ev_demo'
 
@@ -45,7 +44,6 @@ def _build_env(
     profiles: list[dict] | None = None,
     escalator_attrs: dict | None = None,
     escalator_passengers: float = 12.0,
-    mobility_provider: MobilityProvider | None = None,
 ) -> CityLearnEnv:
     dataset = tmp_path / 'case'
     shutil.copytree(MINUTE_DATASET, dataset)
@@ -88,9 +86,6 @@ def _build_env(
         'autosize': False,
         'attributes': {'generation_mode': 'absolute', 'nominal_power': 50.0},
     }
-
-    if mobility_provider is not None:
-        building['chargers']['charger_1_1']['charger_simulation'] = {'source': 'external'}
 
     if with_dhw_storage:
         schema['actions']['dhw_storage'] = {'active': True}
@@ -149,7 +144,6 @@ def _build_env(
         offline=True,
         render_mode='none',
         export_kpis_on_episode_end=False,
-        mobility_provider=mobility_provider,
     )
     env.reset(seed=0)
     return env
@@ -436,42 +430,6 @@ def test_outage_new_deferrable_start_rejected_when_backup_insufficient_without_w
             assert float(building.electrical_storage.electricity_consumption[0]) == pytest.approx(-0.2, abs=1e-5)
             assert bool(appliance.action_feedback_start_blocked[0]) is True
             assert bool(appliance.action_feedback_clip_reason_outage[0]) is True
-    finally:
-        env.close()
-
-
-@pytest.mark.parametrize('connected_seconds, can_start', [(180, False), (450, True)])
-def test_outage_deferrable_start_respects_partial_v2b_connection(tmp_path, connected_seconds, can_start):
-    class Provider:
-        def reset(self, env):
-            pass
-
-        def update(self, env, time_step):
-            if time_step == 1:
-                env.mobility.connect('charger_1_1', 'Electric_Vehicle_1', soc=0.8, connected_seconds=connected_seconds)
-
-    env = _build_env(
-        tmp_path,
-        steps=5,
-        outage_steps=(1,),
-        non_shiftable_load=0.2,
-        vehicle_to_building=True,
-        profiles=[_profile_row('p1', [0.3, 0.3])],
-        cycles=[_cycle_row('c1', 'p1', 1, 1, 2)],
-        mobility_provider=Provider(),
-    )
-    try:
-        building = env.buildings[0]
-        appliance = building.deferrable_appliances[0]
-        with IndependentBalanceAudit(env):
-            _step_actions(env)
-            assert building.power_outage
-            assert building._ops_service.deferrable_appliance_observations(appliance)['can_start'] == float(can_start)
-            _step_actions(env, electric_vehicle_storage_charger_1_1=-1.0, deferrable_appliance_washer_1=1.0)
-        expected_appliance_kwh = 0.3 if can_start else 0.0
-        assert appliance.electricity_consumption[1] == pytest.approx(expected_appliance_kwh, abs=1e-6)
-        assert env.mobility.charger_energy_kwh('charger_1_1') == pytest.approx(-(0.2 + expected_appliance_kwh), abs=1e-6)
-        assert building.non_shiftable_load_device.electricity_consumption[1] == pytest.approx(0.2, abs=1e-6)
     finally:
         env.close()
 

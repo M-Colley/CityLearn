@@ -54,12 +54,9 @@ class InventoryBattery(Battery):
 
     def get_max_input_power(self, energy_init=None):
         energy_init = self.energy_init if energy_init is None else energy_init
-        return self._transfer_input_power(energy_init, self.seconds_per_time_step)
-
-    def _transfer_input_power(self, energy_init, duration_seconds):
         headroom = max(0.0, self.capacity*self.max_soc-energy_init)
         return min(self.max_charge_kw, super().get_max_input_power(energy_init),
-                   headroom/self.charging_efficiency*3600/max(duration_seconds, 1.0e-12))
+                   headroom/self.charging_efficiency*3600/self.seconds_per_time_step)
 
     def get_max_output_power(self, energy_init=None):
         return min(self.max_discharge_kw, Battery.get_max_output_power(self, energy_init))
@@ -73,15 +70,15 @@ class InventoryBattery(Battery):
     def get_current_efficiency(self, power):
         return (self.charging_efficiency if self._charging else self.discharging_efficiency)**2
 
-    def charge(self, energy, **kwargs):
+    def charge(self, energy):
         self._charging = energy >= 0
-        super().charge(energy, **kwargs)
+        super().charge(energy)
 
-    def preview_charge(self, energy, **kwargs):
+    def preview_charge(self, energy):
         charging = self._charging
         self._charging = energy >= 0
         try:
-            return super().preview_charge(energy, **kwargs)
+            return super().preview_charge(energy)
         finally:
             self._charging = charging
 

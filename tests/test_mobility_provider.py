@@ -10,6 +10,8 @@ import pytest
 pytest.importorskip("gymnasium")
 
 from citylearn.citylearn import CityLearnEnv
+from citylearn.internal.balance_audit import IndependentBalanceAudit
+from citylearn.internal.comparison import compare_manifests, context
 from citylearn.mobility import MobilityProvider
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,6 +126,8 @@ def test_external_rows_start_away_and_run_without_provider():
     for name in ("charger_1_1", "charger_2_1"):
         simulation = _charger(env, name).charger_simulation
         assert np.all(simulation.electric_vehicle_charger_state == 3)
+        assert np.all(simulation.electric_vehicle_required_soc_departure == -1.0)
+        assert np.all(simulation.electric_vehicle_estimated_soc_arrival == -1.0)
         assert len(simulation.electric_vehicle_charger_state) == env.time_steps
     assert env.mobility.external_charger_ids == ["charger_1_1", "charger_2_1"]
     assert env.mobility.external_vehicle_ids == [EV]
@@ -212,8 +216,8 @@ def test_vehicle_moves_between_buildings_with_soc_continuity(interface, central_
     # No charging and no drift while away (external vehicle, no standby loss).
     assert battery.soc[3] == pytest.approx(float(battery.soc[2]))
     # The session at building 2 starts from the vehicle's own SOC and is the KPI arrival reference.
-    simulation = _charger(env, "charger_2_1").charger_simulation
-    assert float(simulation.electric_vehicle_current_soc[4]) == pytest.approx(float(battery.soc[3]))
+    arrival_charger = _charger(env, "charger_2_1")
+    assert arrival_charger._topology_connection_soc[4] == pytest.approx(float(battery.soc[3]))
     assert battery.soc[4] > battery.soc[3]
     # Observations returned by step() already show the connections written in that step's update.
     assert [_connected(env, trace[t], "charger_1_1")[0] for t in range(8)] == [1, 1, 0, 0, 0, 0, 0, 0]
@@ -227,6 +231,33 @@ def test_vehicle_moves_between_buildings_with_soc_continuity(interface, central_
         assert _flat_observation(
             env, trace[6], "connected_electric_vehicle_at_charger_charger_2_1_departure_time") == 1.0
     assert np.all(_charger(env, "charger_1_1").electricity_consumption[2:] == 0.0)
+
+
+@pytest.mark.parametrize("soc_change", [-0.1, 0.0, 0.1])
+def test_back_to_back_connections_preserve_provenance(soc_change):
+    def reconnect(env):
+        previous_soc = env.mobility.vehicle_soc(EV)
+        env.mobility.connect("charger_1_1", EV, session_id="second", soc=previous_soc + soc_change)
+
+    provider = Scripted({
+        0: lambda env: env.mobility.connect("charger_1_1", EV, soc=0.3, session_id="first"),
+        1: reconnect,
+        2: lambda env: env.mobility.connect("charger_1_1", EV, session_id="third"),
+    })
+    env = CityLearnEnv(_schema(), central_agent=True, random_seed=0, mobility_provider=provider)
+    with IndependentBalanceAudit(env):
+        env.step(_flat_actions(env, ev=1.0))
+        charger = _charger(env, "charger_1_1")
+        capacity_kwh = _vehicle(env).battery.capacity
+        assert charger._topology_connection_soc[1] == pytest.approx(_vehicle(env).battery.soc[0] + soc_change)
+        env.step(_flat_actions(env, ev=0.0))
+        assert charger._topology_connection_soc[2] == pytest.approx(_vehicle(env).battery.soc[1])
+        env.step(_flat_actions(env, ev=0.0))
+    _, district = env._provenance_service.summary()
+    assert district["grid_external_reset_kwh"] == district["unknown_external_reset_kwh"] == 0.0
+    moved = district["grid_mobility_kwh"] + district["unknown_mobility_kwh"]
+    assert moved == pytest.approx(max(-soc_change, 0.0) * capacity_kwh, abs=2e-6)
+    assert district["grid_stored_kwh"] > 0.0
 
 
 def test_incoming_for_the_connected_vehicle_ends_its_session():
@@ -252,7 +283,7 @@ def test_incoming_for_the_connected_vehicle_ends_its_session():
     assert np.all(charger.electricity_consumption[2:4] == 0.0)
     # The return is a new session that starts from the vehicle's own SOC.
     assert simulation.electric_vehicle_session_id[1] != simulation.electric_vehicle_session_id[4]
-    assert float(simulation.electric_vehicle_current_soc[4]) == pytest.approx(float(_vehicle(env).battery.soc[3]))
+    assert charger._topology_connection_soc[4] == pytest.approx(float(_vehicle(env).battery.soc[3]))
     kpis = env.evaluate_v2(include_business_as_usual=False)
     district = kpis[kpis["level"] == "district"].set_index("cost_function")["value"]
     assert district["district_ev_events_departure_count"] == 1
@@ -272,91 +303,6 @@ def test_provider_reads_away_soc_while_entity_observation_stays_unavailable():
 
 
 # -------------------------------------------------------------------- energy limits
-
-
-def _single_step_energy(*, connected_seconds=None, action=1.0, soc=0.4, floor=None):
-    kwargs = {}
-    if connected_seconds is not None:
-        kwargs["connected_seconds"] = connected_seconds
-    if floor is not None:
-        kwargs["discharge_soc_floor"] = floor
-    plan = {0: lambda env: env.mobility.connect("charger_1_1", EV, soc=soc, **kwargs)}
-    env = CityLearnEnv(_schema(), central_agent=True, random_seed=0, mobility_provider=Scripted(plan))
-    env.reset()
-    env.step(_flat_actions(env, ev=action))
-    return env, float(_charger(env, "charger_1_1").electricity_consumption[0]), float(_vehicle(env).battery.soc[0])
-
-
-def test_connected_seconds_limit_the_energy_of_that_step_only():
-    _, full, full_soc = _single_step_energy()
-    _, half, half_soc = _single_step_energy(connected_seconds=STEP_SECONDS / 2)
-    _, none, none_soc = _single_step_energy(connected_seconds=0.0)
-
-    assert full == pytest.approx(7.2 * STEP_SECONDS / 3600.0, rel=1e-6)
-    assert half == pytest.approx(full / 2.0, rel=1e-6)
-    assert half_soc - 0.4 == pytest.approx((full_soc - 0.4) / 2.0, rel=1e-5)
-    assert none == 0.0 and none_soc == pytest.approx(0.4)
-
-    plan = {0: lambda env: env.mobility.connect("charger_1_1", EV, soc=0.4, connected_seconds=300.0)}
-    env = CityLearnEnv(_schema(), central_agent=True, random_seed=0, mobility_provider=Scripted(plan))
-    env.reset()
-    env.step(_flat_actions(env, ev=1.0))
-    env.step(_flat_actions(env, ev=1.0))
-    consumption = _charger(env, "charger_1_1").electricity_consumption
-    simulation = _charger(env, "charger_1_1").charger_simulation
-    assert np.isnan(simulation.electric_vehicle_connected_seconds[1])
-    assert consumption[1] == pytest.approx(3.0 * consumption[0], rel=1e-5)
-
-
-def test_partial_connection_applies_battery_power_limit_over_the_connected_time():
-    schema = _schema()
-    attributes = schema["buildings"]["Building_1"]["chargers"]["charger_1_1"]["attributes"]
-    attributes["max_charging_power"] = 22.0
-    attributes["nominal_power"] = 22.0
-    attributes["charge_efficiency_curve"] = [[0.0, 0.75], [1.0, 0.96]]
-    plan = {0: lambda env: env.mobility.connect("charger_1_1", EV, soc=0.2, connected_seconds=450.0)}
-    env = CityLearnEnv(schema, central_agent=True, random_seed=0, mobility_provider=Scripted(plan))
-    env.reset()
-    charger = _charger(env, "charger_1_1")
-    preview_power = charger.preview_power_kw(1.0)
-    env.step(_flat_actions(env, ev=1.0))
-    battery = _vehicle(env).battery
-    # The battery (7.2 kW nominal, derated by its capacity-power curve) limits the 22 kW charger
-    # over the 450 s it is plugged in, not over the whole 900 s step.
-    battery_power_kw = float(battery.get_max_input_power(energy_init=0.2 * battery.capacity))
-    assert 6.0 < battery_power_kw <= 7.2
-    dc_energy = float(battery.energy_balance[0])
-    assert dc_energy == pytest.approx(battery_power_kw * 450.0 / 3600.0, rel=1e-6)
-    ac_energy = float(charger.electricity_consumption[0])
-    active_power = ac_energy * 3600.0 / 450.0
-    assert active_power < 22.0
-    assert preview_power == pytest.approx(active_power, rel=1e-6)
-    assert dc_energy / ac_energy == pytest.approx(charger.get_efficiency(active_power / 22.0, True), rel=1e-6)
-
-
-def test_discharge_soc_floor_stops_discharging_at_the_floor():
-    _, free_energy, free_soc = _single_step_energy(action=-1.0, soc=0.5)
-    _, floor_energy, floor_soc = _single_step_energy(action=-1.0, soc=0.5, floor=0.45)
-    _, below_energy, below_soc = _single_step_energy(action=-1.0, soc=0.4, floor=0.45)
-    _, charge_energy, charge_soc = _single_step_energy(action=1.0, soc=0.4, floor=0.45)
-
-    assert free_soc < 0.45 and free_energy < 0.0
-    assert floor_soc == pytest.approx(0.45, abs=1e-6)
-    assert 0.0 > floor_energy > free_energy
-    # Below the floor there is nothing to discharge; charging is unaffected.
-    assert below_energy == 0.0 and below_soc == pytest.approx(0.4)
-    assert charge_energy > 0.0 and charge_soc > 0.4
-
-
-def test_discharge_floor_lasts_for_the_session():
-    plan = {0: lambda env: env.mobility.connect("charger_1_1", EV, soc=0.5, discharge_soc_floor=0.42)}
-    env = CityLearnEnv(_schema(), central_agent=True, random_seed=0, mobility_provider=Scripted(plan))
-    env.reset()
-    for _ in range(4):
-        env.step(_flat_actions(env, ev=-1.0))
-    soc = _vehicle(env).battery.soc[:4]
-    assert np.all(soc >= 0.42 - 1e-6)
-    assert soc[3] == pytest.approx(0.42, abs=1e-6)
 
 
 def test_external_vehicle_has_no_random_drift_but_other_vehicles_keep_it():
@@ -413,8 +359,7 @@ def test_departure_kpis_and_business_as_usual_replay_follow_the_written_sessions
     plan = {
         0: lambda env: env.mobility.connect("charger_1_1", EV, soc=0.3, departure_steps=2, required_soc=0.5),
         2: lambda env: (env.mobility.away("charger_1_1"), env.mobility.set_vehicle_soc(EV, 0.25)),
-        3: lambda env: env.mobility.connect("charger_2_1", EV, departure_steps=2, required_soc=0.95,
-                                            connected_seconds=600.0),
+        3: lambda env: env.mobility.connect("charger_2_1", EV, departure_steps=2, required_soc=0.95),
         5: lambda env: env.mobility.away("charger_2_1"),
     }
     env = CityLearnEnv(_schema(), central_agent=True, random_seed=0, mobility_provider=Scripted(plan))
@@ -444,9 +389,8 @@ def test_departure_kpis_and_business_as_usual_replay_follow_the_written_sessions
     assert bau_battery.soc[0] > _vehicle(env).battery.soc[0]
     driven = float(_vehicle(env).battery.soc[2]) - float(_vehicle(env).battery.soc[1])
     assert float(bau_battery.soc[2]) - float(bau_battery.soc[1]) == pytest.approx(driven, abs=1e-6)
-    # The BAU's partial-interval step at building 2 is two thirds of a full-power step.
     bau_consumption = _charger(bau, "charger_2_1").electricity_consumption
-    assert bau_consumption[3] == pytest.approx(7.2 * 600.0 / 3600.0, rel=1e-5)
+    assert bau_consumption[3] == pytest.approx(7.2 * STEP_SECONDS / 3600.0, rel=1e-5)
 
 
 # ----------------------------------------------------------------------- errors
@@ -476,11 +420,8 @@ def _error_env(action, *, second_ev=True, file_charger=False):
         (lambda env: env.mobility.connect("charger_1_1", EV, soc=1.2), r"soc must be in \[0, 1\]"),
         (lambda env: env.mobility.connect("charger_1_1", EV, soc=float("nan")), "soc must be finite"),
         (lambda env: env.mobility.connect("charger_1_1", EV, required_soc=-0.1), "required_soc must be in"),
-        (lambda env: env.mobility.connect("charger_1_1", EV, discharge_soc_floor=2), "discharge_soc_floor must be in"),
         (lambda env: env.mobility.set_vehicle_soc(EV, -0.01), r"soc must be in \[0, 1\]"),
         (lambda env: env.mobility.incoming("charger_1_1", EV, soc_on_arrival=1.5), "soc_on_arrival must be in"),
-        (lambda env: env.mobility.connect("charger_1_1", EV, connected_seconds=901), r"connected_seconds must be in \[0, 900\]"),
-        (lambda env: env.mobility.connect("charger_1_1", EV, connected_seconds=-1), "connected_seconds must be in"),
         (lambda env: env.mobility.connect("charger_1_1", EV, departure_steps=-2), "departure_steps must be"),
         (lambda env: env.mobility.connect("charger_1_1", EV, departure_steps=1.5), "departure_steps must be"),
         (lambda env: env.mobility.connect("charger_1_1", EV, session_id=" "), "session_id must be"),
@@ -527,6 +468,28 @@ def test_duplicate_external_charger_ids_are_rejected():
         "charger_1_1": schema["buildings"]["Building_2"]["chargers"]["charger_2_1"]}
     with pytest.raises(ValueError, match="Charger ids must be unique"):
         CityLearnEnv(schema, central_agent=True, random_seed=0)
+
+
+def test_mobility_comparison_evidence_records_the_active_provider():
+    class Replacement(Scripted):
+        pass
+
+    env = CityLearnEnv(_schema(), central_agent=True, mobility_provider=Scripted())
+    live = context(env, {})
+    assert live["mobility"] == {
+        "source": "external",
+        "provider": f"{Scripted.__module__}.{Scripted.__qualname__}",
+        "external_chargers": ["charger_1_1", "charger_2_1"],
+        "external_vehicles": [EV],
+        "business_as_usual": "observed_mobility_replay",
+    }
+    env.mobility_provider = Replacement()
+    assert context(env, {})["mobility"] == live["mobility"]
+    env.reset()
+    changed = context(env, {})
+    assert "mobility" in compare_manifests(
+        {"comparison_context": live}, {"comparison_context": changed}
+    )["mismatches"]
 
 
 def test_provider_replacement_applies_at_reset():

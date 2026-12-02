@@ -1836,7 +1836,7 @@ class Battery(StorageDevice, ElectricDevice):
             'discharge_power_curve': self.discharge_power_curve,
         }
 
-    def charge(self, energy: float, *, duration_seconds: float = None, soc_floor: float = None):
+    def charge(self, energy: float):
         """Charges or discharges storage with respect to specified energy while considering `capacity` degradation and `soc_init` 
         limitations, losses to the environment quantified by `efficiency`, `power_efficiency_curve` and `capacity_power_curve`.
 
@@ -1844,11 +1844,6 @@ class Battery(StorageDevice, ElectricDevice):
         ----------
         energy : float
             Energy to charge if (+) or discharge if (-) in [kWh].
-
-        duration_seconds : float, optional
-            Duration over which to apply the power limits and efficiency curves, in seconds.
-        soc_floor : float, optional
-            Minimum SOC during discharge, as a fraction of nominal capacity.
 
         Notes
         -----
@@ -1871,12 +1866,7 @@ class Battery(StorageDevice, ElectricDevice):
             same_step_transfer = self._balance_time_step == t
         except AttributeError:
             same_step_transfer = False
-        if duration_seconds is None and soc_floor is None:
-            energy, efficiency = self._limit_charge_energy(energy, energy_init, degraded_capacity)
-        else:
-            energy, efficiency = self._limit_charge_energy(
-                energy, energy_init, degraded_capacity, duration_seconds=duration_seconds, soc_floor=soc_floor,
-            )
+        energy, efficiency = self._limit_charge_energy(energy, energy_init, degraded_capacity)
         # One efficiency entry per operation: the efficiency at the power finally applied.
         self.efficiency = efficiency
         if not same_step_transfer:
@@ -1902,7 +1892,7 @@ class Battery(StorageDevice, ElectricDevice):
             dataset_resolution_balance = self.energy_balance[t] / ratio
         self.update_electricity_consumption(dataset_resolution_balance, enforce_polarity=False)
 
-    def preview_charge(self, energy: float, *, duration_seconds: float = None, soc_floor: float = None) -> float:
+    def preview_charge(self, energy: float) -> float:
         """Energy that :py:meth:`charge` would apply for `energy`, without changing the battery.
 
         Parameters
@@ -1917,12 +1907,7 @@ class Battery(StorageDevice, ElectricDevice):
             in the same units.
         """
 
-        if duration_seconds is None and soc_floor is None:
-            energy, _ = self._limit_charge_energy(energy, self.energy_init, self.degraded_capacity)
-        else:
-            energy, _ = self._limit_charge_energy(
-                energy, self.energy_init, self.degraded_capacity, duration_seconds=duration_seconds, soc_floor=soc_floor,
-            )
+        energy, _ = self._limit_charge_energy(energy, self.energy_init, self.degraded_capacity)
         return energy
 
     def force_set_soc(self, soc: float):
@@ -1942,10 +1927,7 @@ class Battery(StorageDevice, ElectricDevice):
                 soc = float(limit)
         super().force_set_soc(soc)
 
-    def _limit_charge_energy(
-        self, energy: float, energy_init: float, degraded_capacity: float,
-        *, duration_seconds: float = None, soc_floor: float = None,
-    ) -> Tuple[float, float]:
+    def _limit_charge_energy(self, energy: float, energy_init: float, degraded_capacity: float) -> Tuple[float, float]:
         """Limit a requested charge (+) or discharge (-) and return it with the efficiency at that power.
 
         `energy` and the returned energy are dataset-resolution kWh, as :py:meth:`charge` takes them. The
@@ -1961,11 +1943,7 @@ class Battery(StorageDevice, ElectricDevice):
         ratio = self.time_step_ratio
         ratio = 1.0 if ratio in (None, 0) else ratio
         requested_energy = (energy if type(energy) is float else float(energy)) * ratio
-        seconds = float(self.seconds_per_time_step if duration_seconds is None else duration_seconds)
-        if duration_seconds is not None and not 0.0 <= seconds <= self.seconds_per_time_step:
-            raise ValueError(f'duration_seconds must be within [0, {self.seconds_per_time_step}].')
-        if soc_floor is not None and not 0.0 <= soc_floor <= 1.0:
-            raise ValueError('soc_floor must be within [0, 1].')
+        seconds = float(self.seconds_per_time_step)
         raw_hours = (0.0 if seconds < 0.0 else seconds) / 3600.0
         step_hours = 1.0e-12 if raw_hours < 1.0e-12 else raw_hours
         t = self.time_step
@@ -1983,10 +1961,7 @@ class Battery(StorageDevice, ElectricDevice):
         )
 
         if requested_energy >= 0:
-            raw_in = float(
-                self.get_max_input_power(energy_init=budget_energy) if duration_seconds is None
-                else self._transfer_input_power(budget_energy, seconds)
-            )
+            raw_in = float(self.get_max_input_power(energy_init=budget_energy))
             max_input_power = raw_in if raw_in >= 0.0 or raw_in != raw_in else 0.0
             max_input_energy = max_input_power * raw_hours
             if same_step_transfer:
@@ -2048,8 +2023,6 @@ class Battery(StorageDevice, ElectricDevice):
         requested_output = abs(requested_energy)
         limited_output = min(requested_output, max_output_energy)
         soc_limit_wrt_dod = 1.0 - self.depth_of_discharge
-        if soc_floor is not None:
-            soc_limit_wrt_dod = max(soc_limit_wrt_dod, soc_floor)
         minimum_energy = soc_limit_wrt_dod * self.capacity
         available_dod_energy = max(energy_init - minimum_energy, 0.0)
 
@@ -2063,11 +2036,6 @@ class Battery(StorageDevice, ElectricDevice):
             limited_output = new_limited
 
         return -limited_output / ratio, efficiency
-
-    def _transfer_input_power(self, energy_init: float, duration_seconds: float) -> float:
-        """Charge power during a connection that spans part of the control step."""
-
-        return self.get_max_input_power(energy_init=energy_init)
 
     def _step_share_power(self, charging: bool, energy_init: float) -> float:
         """Power limit, in [kW], that sets the share of a control step a transfer in one direction takes."""

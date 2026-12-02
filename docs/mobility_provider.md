@@ -34,7 +34,7 @@ The first two callbacks can write through `env.mobility`. The terminal callback 
 
 A connection persists until a provider write releases or replaces it. Arrival and departure countdowns decrease to zero. The provider controls when a vehicle disconnects. The `external_charger_ids`, `external_vehicle_ids` and `vehicle_ids` properties list the known identifiers.
 
-At the start of a session, `connect(..., soc=...)` can supply arrival SOC. Otherwise, CityLearn uses the vehicle’s current SOC. `departure_steps` and `required_soc` set the departure forecast and target. An optional `session_id` distinguishes consecutive sessions for the same EV and charger. `connected_seconds` sets how long power flows within the current interval. `discharge_soc_floor` sets a session-specific discharge limit. When the electrical service limits charger power, it uses the power during the connection. Outage supply and demand use the energy transferred during that connection. The provider reads average power over the full control interval.
+At the start of a session, `connect(..., soc=...)` can supply arrival SOC. Otherwise, CityLearn uses the vehicle’s current SOC. `departure_steps` and `required_soc` set the departure forecast and target. The vehicle’s `Battery` sets its physical SOC bounds. An optional `session_id` distinguishes consecutive sessions for the same EV and charger. Unknown SOC forecasts and targets use `-1.0`.
 
 The controller sees the usual charger observations after association, and the entity interface shows vehicle SOC while connected. The provider can read a vehicle’s SOC while it is away.
 
@@ -42,24 +42,77 @@ The controller sees the usual charger observations after association, and the en
 
 CityLearn’s business-as-usual reference replays the observed connections and applies the provider’s recorded SOC changes to its own charging history. This comparison holds the observed mobility fixed. For a counterfactual that lets a different charging policy change routing or parking, run a separate live SUMO episode with that policy.
 
-## Example
+Export comparison evidence records the provider class and the identifiers of the external chargers and vehicles. It records that the business-as-usual reference replays observed mobility.
+
+## Sampling connections
+
+The provider supplies one connection state for each CityLearn control interval. Use a step that matches the building input data. CityLearn supports datasets at 15-second intervals. With fixed power, sampling an isolated parking stop at the start of each 15-second interval can shift its total energy by less than one interval of energy. At 11 kW that is 0.046 kWh. A stop can fall entirely between two samples.
+
+## Optional TraCI example
+
+Install SUMO, put its executable on `PATH` and install the Python package `traci`. Configure CityLearn with an external charger named `charger_1_1` and a vehicle named `EV_1`. Give the SUMO scenario a parking area named `home` and a vehicle with the same ID and a planned stop there. Use a SUMO step that divides the CityLearn interval.
+
+The provider reports the energy and SOC from each completed CityLearn interval, advances SUMO to the next boundary, and samples the parking area. A study can replace `report` with a callback that updates a SUMO vehicle’s routing or parking plan using those settled values.
 
 ```python
-class Provider:
+import traci
+
+from citylearn.citylearn import CityLearnEnv
+
+
+class SumoParking:
+    def __init__(self, sumocfg, on_settled):
+        self.sumocfg = sumocfg
+        self.on_settled = on_settled
+        self.connection = None
+
     def reset(self, env):
-        env.mobility.connect("charger_1_1", "EV_1", soc=0.4, departure_steps=2)
+        self.close()
+        traci.start(["sumo", "-c", self.sumocfg], label="citylearn")
+        self.connection = traci.getConnection("citylearn")
+        self.start_s = self.connection.simulation.getTime()
+        self._publish(env)
 
     def update(self, env, time_step):
-        if time_step == 2:
+        self._settle_and_advance(env, time_step)
+        self._publish(env)
+
+    def finalize(self, env):
+        self._settle_and_advance(env, env.time_step)
+
+    def _settle_and_advance(self, env, time_step):
+        self.on_settled(
+            self.connection,
+            env.mobility.vehicle_soc("EV_1"),
+            env.mobility.charger_energy_kwh("charger_1_1"),
+        )
+        self.connection.simulationStep(self.start_s + time_step * env.seconds_per_time_step)
+
+    def _publish(self, env):
+        if "EV_1" in self.connection.parkingarea.getVehicleIDs("home"):
+            env.mobility.connect("charger_1_1", "EV_1")
+        else:
             env.mobility.away("charger_1_1")
-            soc = env.mobility.vehicle_soc("EV_1")
-            env.mobility.set_vehicle_soc("EV_1", max(0.0, soc - 0.1))
-        elif time_step == 3:
-            env.mobility.connect("charger_2_1", "EV_1", connected_seconds=450)
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
 
 
-env.mobility_provider = Provider()
-observations, info = env.reset()
+def report(connection, soc, ac_kwh):
+    print(connection.simulation.getTime(), soc, ac_kwh)
+
+
+env = CityLearnEnv("schema.json", central_agent=True, interface="flat")
+provider = SumoParking("scenario.sumocfg", report)
+env.mobility_provider = provider
+try:
+    env.reset()
+    actions = [[float(name == "electric_vehicle_storage_charger_1_1") for name in env.action_names[0]]]
+    while not env.terminated:
+        env.step(actions)
+finally:
+    provider.close()
+    env.close()
 ```
-
-The example assumes a 900-second control interval and two external chargers. The [SUMO reference adapter](https://github.com/M-Colley/mobility-energy-cosim) implements the provider lifecycle with an external simulator.
