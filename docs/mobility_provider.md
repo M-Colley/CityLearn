@@ -2,7 +2,7 @@
 
 A mobility provider lets a simulator such as SUMO decide where and when electric vehicles park. CityLearn settles each interval’s charging and discharging energy. The provider can use the resulting energy and state of charge (SOC) to inform the next routing or parking decision.
 
-[Versão portuguesa](pt/mobility_provider.md)
+Portuguese version: [pt/mobility_provider.md](pt/mobility_provider.md).
 
 ## Configuration
 
