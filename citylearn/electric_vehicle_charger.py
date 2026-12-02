@@ -454,8 +454,15 @@ class Charger(Environment):
 
         return 0.0, True
 
-    def _battery_command(self, signed_power_kw: float, charging: bool) -> Tuple[float, float, float]:
-        """Charger efficiency, commanded AC energy and battery-side energy, in control-step kWh, for a power request."""
+    def _battery_command(
+        self, signed_power_kw: float, charging: bool, transfer_seconds: float = None
+    ) -> Tuple[float, float, float]:
+        """Charger efficiency, commanded AC energy and battery-side energy, in control-step kWh, for a power request.
+
+        ``transfer_seconds`` is the time the power is applied for, the time step by default.
+        """
+
+        transfer_seconds = self.seconds_per_time_step if transfer_seconds is None else transfer_seconds
 
         if charging:
             applied_power_kw = abs(signed_power_kw)
@@ -464,7 +471,7 @@ class Charger(Environment):
             commanded_energy_kwh = normalized_power_action_to_energy_kwh(
                 normalized_power,
                 self.max_charging_power,
-                self.seconds_per_time_step,
+                transfer_seconds,
             )
             battery_energy_kwh = commanded_energy_kwh * efficiency
         else:
@@ -474,14 +481,14 @@ class Charger(Environment):
             commanded_energy_kwh = -normalized_power_action_to_energy_kwh(
                 normalized_power,
                 self.max_discharging_power,
-                self.seconds_per_time_step,
+                transfer_seconds,
             )
             battery_energy_kwh = commanded_energy_kwh / max(efficiency, ZERO_DIVISION_PLACEHOLDER)
 
         return efficiency, commanded_energy_kwh, battery_energy_kwh
 
     def _applied_ac_energy(self, battery_energy_kwh: float, commanded_battery_energy_kwh: float, charging: bool,
-                           efficiency: float) -> Tuple[float, float]:
+                           efficiency: float, transfer_seconds: float = None) -> Tuple[float, float]:
         """Charger efficiency and AC energy, in control-step kWh, for the energy the EV battery accepted.
 
         When the battery limits the transfer, the efficiency curve is evaluated at the applied AC power instead
@@ -506,7 +513,8 @@ class Charger(Environment):
             return float(self.get_efficiency(0.0, charging)), 0.0
 
         max_power_kw = float(self.max_charging_power if charging else self.max_discharging_power)
-        max_ac_energy = power_kw_to_energy_kwh(max(max_power_kw, 0.0), self.seconds_per_time_step)
+        transfer_seconds = self.seconds_per_time_step if transfer_seconds is None else transfer_seconds
+        max_ac_energy = power_kw_to_energy_kwh(max(max_power_kw, 0.0), transfer_seconds)
         if max_ac_energy <= 0.0:
             return float(self.get_efficiency(0.0, charging)), 0.0
 
@@ -515,7 +523,7 @@ class Charger(Environment):
         power_denom = max(max_power_kw, ZERO_DIVISION_PLACEHOLDER)
 
         def eff_at(ac_mag: float) -> float:
-            normalized_power = abs(energy_kwh_to_power_kw(ac_mag, self.seconds_per_time_step)) / power_denom
+            normalized_power = abs(energy_kwh_to_power_kw(ac_mag, transfer_seconds)) / power_denom
             return float(self.get_efficiency(normalized_power, charging))
 
         def residual(ac_mag: float) -> Tuple[float, float]:
@@ -554,10 +562,9 @@ class Charger(Environment):
         return eff_mid, sign * mid
 
     def preview_power_kw(self, action_value: float) -> float:
-        """Signed AC power in [kW] that :py:meth:`update_connected_electric_vehicle_soc` would draw, without applying it.
+        """Preview settled AC power in kW while the vehicle is plugged in.
 
-        It is the requested power limited by what the connected EV battery can take or give at this step: zero
-        without a connected EV, and the energy to full or the energy available otherwise.
+        The connected EV battery's limits cap the requested power during the transfer interval.
         """
 
         signed_power_kw, charging = self._signed_power_from_action(action_value)
@@ -565,21 +572,58 @@ class Charger(Environment):
         if signed_power_kw == 0.0 or electric_vehicle is None:
             return 0.0
 
-        efficiency, _, battery_energy_kwh = self._battery_command(signed_power_kw, charging)
+        connected_seconds, soc_floor = self._session_limits()
+        if connected_seconds == 0.0:
+            return 0.0
+
+        duration = {} if connected_seconds is None else {'transfer_seconds': connected_seconds}
+        efficiency, _, battery_energy_kwh = self._battery_command(signed_power_kw, charging, **duration)
         battery = electric_vehicle.battery
         ratio = getattr(battery, 'time_step_ratio', None)
         battery_command = to_dataset_resolution_energy(battery_energy_kwh, ratio)
-        battery_energy = battery.preview_charge(battery_command)
+        limits = self._battery_transfer_limits(connected_seconds, soc_floor, charging)
+        battery_energy = battery.preview_charge(battery_command, **limits)
         ratio = 1.0 if ratio in (None, 0) else float(ratio)
         battery_energy *= ratio
-        _, ac_energy = self._applied_ac_energy(battery_energy, battery_energy_kwh, charging, efficiency)
-        return energy_kwh_to_power_kw(ac_energy, self.seconds_per_time_step)
+        _, ac_energy = self._applied_ac_energy(battery_energy, battery_energy_kwh, charging, efficiency, **duration)
+        # Electrical service is sized for the power while the vehicle is plugged in.
+        transfer_seconds = self.seconds_per_time_step if connected_seconds is None else connected_seconds
+        return energy_kwh_to_power_kw(ac_energy, transfer_seconds)
 
     def get_requested_power_kw(self, action_value: float) -> float:
         """Return the signed charger power request in kW after min-power deadband."""
 
         signed_power_kw, _ = self._signed_power_from_action(action_value)
         return signed_power_kw
+
+    def _session_limits(self) -> Tuple[float, float]:
+        """Connected seconds and discharge SOC floor of the current row, ``None`` when not set.
+
+        Only schedules written by a mobility provider (:mod:`citylearn.mobility`) have these rows.
+        """
+
+        simulation = self.charger_simulation
+        connected_seconds = getattr(simulation, 'electric_vehicle_connected_seconds', None)
+        soc_floor = getattr(simulation, 'electric_vehicle_discharge_soc_floor', None)
+        if connected_seconds is None and soc_floor is None:
+            return None, None
+
+        def value(values):
+            if values is None or not 0 <= self.time_step < len(values):
+                return None
+            value = float(values[self.time_step])
+            return value if np.isfinite(value) else None
+
+        return value(connected_seconds), value(soc_floor)
+
+    @staticmethod
+    def _battery_transfer_limits(connected_seconds, soc_floor, charging):
+        limits = {}
+        if connected_seconds is not None:
+            limits['duration_seconds'] = connected_seconds
+        if soc_floor is not None and not charging:
+            limits['soc_floor'] = soc_floor
+        return limits
 
     def update_connected_electric_vehicle_soc(self, action_value: float):
         """
@@ -589,8 +633,18 @@ class Charger(Environment):
         ----------
         action_value : float
             The normalized charging or discharging action (range [-1, 1]).
+
+        Notes
+        -----
+        When a mobility provider limits the connection to part of the time step
+        (``connected_seconds``), the commanded power is applied for that time only. A session's
+        ``discharge_soc_floor`` caps discharging so that the battery SOC stays at or above it.
         """
         signed_power_kw, charging = self._signed_power_from_action(action_value)
+        connected_seconds, soc_floor = self._session_limits()
+
+        if connected_seconds is not None and connected_seconds <= 0.0:
+            signed_power_kw = 0.0
 
         if signed_power_kw == 0.0:
             # Keep EV SOC state consistent at the current timestep even when no power is requested.
@@ -600,7 +654,10 @@ class Charger(Environment):
             self.__past_charging_action_values_kwh[self.time_step] = 0
             return
 
-        efficiency, commanded_energy_kwh, battery_energy_kwh = self._battery_command(signed_power_kw, charging)
+        duration = {} if connected_seconds is None else {'transfer_seconds': connected_seconds}
+        efficiency, commanded_energy_kwh, battery_energy_kwh = self._battery_command(
+            signed_power_kw, charging, **duration,
+        )
         self.__past_charging_action_values_kwh[self.time_step] = commanded_energy_kwh
 
         if self.connected_electric_vehicle:
@@ -609,13 +666,16 @@ class Charger(Environment):
             # Battery model expects dataset-resolution energy. Convert from control-step kWh when needed.
             ratio = getattr(electric_vehicle.battery, 'time_step_ratio', None)
             battery_command = to_dataset_resolution_energy(battery_energy_kwh, ratio)
-            electric_vehicle.battery.charge(battery_command)
+            limits = self._battery_transfer_limits(connected_seconds, soc_floor, charging)
+            electric_vehicle.battery.charge(battery_command, **limits)
 
             if getattr(electric_vehicle.battery, '_balance_time_step', -1) == self.time_step:
                 battery_energy_balance = float(electric_vehicle.battery._last_transfer_energy)
             else:
                 battery_energy_balance = float(electric_vehicle.battery.energy_balance[self.time_step])
-            _, ac_energy = self._applied_ac_energy(battery_energy_balance, battery_energy_kwh, charging, efficiency)
+            _, ac_energy = self._applied_ac_energy(
+                battery_energy_balance, battery_energy_kwh, charging, efficiency, **duration,
+            )
             # Add in float64 before storing, as NumPy 1 did; NEP 50 would add a Python float in float32.
             self.__electricity_consumption[self.time_step] = float(self.__electricity_consumption[self.time_step]) + ac_energy
             self.__gross_energy_charge[self.time_step] = float(self.__gross_energy_charge[self.time_step]) + max(float(ac_energy), 0.0)

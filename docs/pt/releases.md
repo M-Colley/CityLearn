@@ -3,6 +3,12 @@
 Alterações, compatibilidade, validação e medições da versão atual do CityLearn.
 O [guia de publicação](publishing.md) descreve o procedimento para mantenedores.
 
+## Por publicar
+
+### Adicionado
+
+- **Mobilidade de VE em tempo real.** Um fornecedor de mobilidade pode atualizar os calendários dos carregadores, comunicar o SOC após condução e ler a energia calculada em cada passo de controlo. Consulte [fornecedores externos de mobilidade](mobility_provider.md).
+
 ## v3.9.2 - 2026-12-01
 
 ### Novidades

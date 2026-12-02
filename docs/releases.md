@@ -8,6 +8,12 @@ Portuguese version: [pt/releases.md](pt/releases.md).
 For package publication, version policy and the release checklist, see the
 [publishing guide](publishing.md).
 
+## Unreleased
+
+### Added
+
+- **Live EV mobility.** A mobility provider can update charger schedules, report driving SOC and read settled energy at control-step boundaries. See [external mobility providers](mobility_provider.md).
+
 ## v3.9.2 - 2026-12-01
 
 ### What's new

@@ -2313,6 +2313,14 @@ class BuildingOpsService:
         hours = seconds / 3600.0
         return 1.0e-12 if hours < 1.0e-12 else hours
 
+    def _charger_transfer_hours(self, charger) -> float:
+        """Return the connection interval to use when converting charger power into energy."""
+        if isinstance(charger, Charger):
+            connected_seconds, _ = charger._session_limits()
+            if connected_seconds is not None:
+                return connected_seconds / 3600.0
+        return self._step_hours()
+
     def _control_step_energy_to_power_kw(self, energy_kwh: float) -> float:
         seconds = float(self.building.seconds_per_time_step)
         if seconds < 0.0:
@@ -2369,11 +2377,15 @@ class BuildingOpsService:
 
         if action_key.startswith('electric_vehicle_storage_'):
             charger = getattr(func, '__self__', None)
-            if charger is not None and action < 0.0 and building.outage_vehicle_to_building \
-                    and charger.connected_electric_vehicle is not None:
+            if charger is None:
+                return (0.0,)
+            transfer_hours = self._charger_transfer_hours(charger)
+            if transfer_hours <= 0.0:
+                return (0.0,)
+            if action < 0.0 and building.outage_vehicle_to_building and charger.connected_electric_vehicle is not None:
                 # Vehicle-to-building backup supplies only the islanded load that local supply leaves uncovered.
                 requested_power_kw = min(self._charger_requested_power_kw(charger, action), 0.0)
-                unserved_kw = self._outage_unserved_load_kw()
+                unserved_kw = self._outage_unserved_load_kw() * (self._step_hours() / transfer_hours)
                 feasible_power_kw = min(self._feasible_charger_power_kw(charger, action, requested_power_kw), 0.0)
                 if feasible_power_kw < 0.0 and -feasible_power_kw <= unserved_kw + 1.0e-9:
                     # Near-DoD bottom-off: feasible discharge fits within islanded load even if
@@ -2383,11 +2395,11 @@ class BuildingOpsService:
                     target_power_kw = max(requested_power_kw, -unserved_kw)
                 return (self._charger_action_from_power_kw(charger, target_power_kw),)
 
-            if charger is None or action <= 0.0:
+            if action <= 0.0:
                 return (0.0,)
 
             available_energy_kwh = max(self._safe_scalar(building.downward_electrical_flexibility, 0.0), 0.0)
-            available_power_kw = self._control_step_energy_to_power_kw(available_energy_kwh)
+            available_power_kw = available_energy_kwh / transfer_hours
             requested_power_kw = max(self._charger_requested_power_kw(charger, action), 0.0)
             feasible_power_kw = max(self._feasible_charger_power_kw(charger, action, requested_power_kw), 0.0)
             if feasible_power_kw > 0.0 and feasible_power_kw <= available_power_kw + 1.0e-9:
@@ -2543,7 +2555,7 @@ class BuildingOpsService:
             if req_kw < 0.0 and self._feasible_storage_power_kw(req_kw) < 0.0:
                 bess_req_kw = req_kw
 
-        v2b_sources: List[Tuple[object, float, float]] = []
+        v2b_sources: List[Tuple[object, float, float, float]] = []
         if building.outage_vehicle_to_building and electric_vehicle_storage_actions:
             for charger_id, ev_action in electric_vehicle_storage_actions.items():
                 if self._safe_scalar(ev_action, 0.0) >= 0.0:
@@ -2554,8 +2566,11 @@ class BuildingOpsService:
                 req_kw = min(self._charger_requested_power_kw(charger, ev_action), 0.0)
                 if req_kw >= 0.0:
                     continue
+                transfer_hours = self._charger_transfer_hours(charger)
+                if transfer_hours <= 0.0:
+                    continue
                 min_kw = max(self._safe_scalar(getattr(charger, 'min_discharging_power', 0.0), 0.0), 0.0)
-                v2b_sources.append((charger, req_kw, min_kw * step_hours))
+                v2b_sources.append((charger, req_kw, min_kw * transfer_hours, transfer_hours))
 
         if bess_req_kw >= 0.0 and not v2b_sources:
             return 0.0
@@ -2575,11 +2590,11 @@ class BuildingOpsService:
                 uncovered = max(uncovered - bess_kwh, 0.0)
                 if uncovered <= 1.0e-9:
                     return True
-            for charger, req_kw, min_kwh in v2b_sources:
+            for charger, req_kw, min_kwh, transfer_hours in v2b_sources:
                 if uncovered + 1.0e-9 >= min_kwh:
-                    target_kw = max(req_kw, -uncovered / step_hours)
+                    target_kw = max(req_kw, -uncovered / transfer_hours)
                     target_action = self._charger_action_from_power_kw(charger, target_kw)
-                    v2b_kwh = max(-self._feasible_charger_power_kw(charger, target_action, target_kw), 0.0) * step_hours
+                    v2b_kwh = max(-self._feasible_charger_power_kw(charger, target_action, target_kw), 0.0) * transfer_hours
                     uncovered = max(uncovered - v2b_kwh, 0.0)
                     if uncovered <= 1.0e-9:
                         return True
@@ -3135,13 +3150,14 @@ class BuildingOpsService:
                 if charger.connected_electric_vehicle is None:
                     continue
                 max_dis_kw = max(self._safe_scalar(getattr(charger, 'max_discharging_power', 0.0), 0.0), 0.0)
-                if max_dis_kw <= 0.0:
+                transfer_hours = self._charger_transfer_hours(charger)
+                if max_dis_kw <= 0.0 or transfer_hours <= 0.0:
                     continue
                 min_dis_kw = max(self._safe_scalar(getattr(charger, 'min_discharging_power', 0.0), 0.0), 0.0)
-                if uncovered + 1.0e-9 >= min_dis_kw * step_hours:
-                    target_kw = max(-max_dis_kw, -uncovered / step_hours)
+                if uncovered + 1.0e-9 >= min_dis_kw * transfer_hours:
+                    target_kw = max(-max_dis_kw, -uncovered / transfer_hours)
                     target_action = self._charger_action_from_power_kw(charger, target_kw)
-                    v2b_kwh = max(-self._feasible_charger_power_kw(charger, target_action, target_kw), 0.0) * step_hours
+                    v2b_kwh = max(-self._feasible_charger_power_kw(charger, target_action, target_kw), 0.0) * transfer_hours
                     uncovered = max(uncovered - v2b_kwh, 0.0)
                     if uncovered <= 1.0e-9:
                         return True
