@@ -8,6 +8,10 @@ Portuguese version: [pt/releases.md](pt/releases.md).
 For package publication, version policy and the release checklist, see the
 [publishing guide](publishing.md).
 
+## Unreleased
+
+- Added an example that converts SUMO stops and battery output to CityLearn charger schedules with recorded arrival SOC and net trip energy.
+
 ## v3.9.2 - 2026-12-01
 
 ### What's new

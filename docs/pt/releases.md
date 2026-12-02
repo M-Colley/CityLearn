@@ -3,6 +3,10 @@
 Alterações, compatibilidade, validação e medições da versão atual do CityLearn.
 O [guia de publicação](publishing.md) descreve o procedimento para mantenedores.
 
+## Por publicar
+
+- Foi adicionado um exemplo que converte paragens e dados de bateria do SUMO em horários de carregamento do CityLearn com o SOC à chegada e a energia líquida da viagem.
+
 ## v3.9.2 - 2026-12-01
 
 ### Novidades
